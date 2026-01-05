@@ -6,24 +6,90 @@ Multi-step, non-deterministic systems (LLM pipelines, recommendation engines, fr
 
 X-Ray provides visibility into decision reasoning at each step. Unlike distributed tracing (Jaeger, Zipkin) which focuses on performance metrics and service calls, X-Ray captures the *why*: candidates considered, filters applied, scores assigned, and reasoning behind selections.
 
-The system follows a simple flow: Python SDK instruments pipeline code → traces sent to FastAPI backend → stored in SQLite → queried via REST API. The prototype uses SQLite for simplicity, but the data model and API design support scaling to production databases.
+The system follows a simple flow: Python SDK instruments pipeline code → traces sent to FastAPI backend → stored in SQLite → queried via REST API or Streamlit UI. The prototype uses SQLite for simplicity, but the data model and API design support scaling to production databases.
 
 ```mermaid
 graph LR
     A[Pipeline Code<br/>+ X-Ray SDK] -->|POST /ingest| B[X-Ray Backend<br/>FastAPI]
     B -->|Store| C[SQLite<br/>Storage]
-    B -->|GET /traces| D[Query/Debug<br/>Tools]
+    B -->|GET /traces| D[Streamlit UI<br/>Interactive Browser]
+    B -->|GET /traces| E[REST API<br/>Programmatic Access]
 ```
 
 ## 2. Data Model
 
 The data model centers on three hierarchical entities: **Trace**, **Step**, and **Artifact**.
 
-- **Trace**: Complete pipeline execution with status, tags, input/output, and timing
-- **Step**: Single decision point (e.g., "filtering", "ranking") with input/output counts and typed artifacts
+- **Trace**: Complete pipeline execution with status, tags, input/output, timing, and project grouping
+- **Step**: Single decision point (e.g., "filtering", "ranking") with input/output counts, step_type, and typed artifacts
 - **Artifact**: Typed attachment carrying decision data (e.g., `reduction_summary`, `selection_reasoning`)
 
 The hierarchy mirrors pipeline structure—a trace contains steps, steps contain artifacts. This makes debugging intuitive: load a trace, walk through steps, inspect artifacts to understand decisions.
+
+```mermaid
+classDiagram
+    class Trace {
+        +str id
+        +str trace_id
+        +str pipeline_name
+        +str project_name
+        +datetime started_at
+        +datetime ended_at
+        +str status
+        +List[str] tags
+        +Dict input
+        +Dict output
+        +Dict metadata
+        +List[Step] steps
+    }
+    
+    class Step {
+        +str id
+        +str name
+        +str step_type
+        +Dict input
+        +Dict output
+        +int input_count
+        +int output_count
+        +List[Artifact] artifacts
+        +Dict metadata
+        +datetime started_at
+        +datetime ended_at
+        +str parent_step_id
+    }
+    
+    class Artifact {
+        +str type
+        +Dict data
+        +datetime timestamp
+    }
+    
+    Trace "1" --> "*" Step
+    Step "1" --> "*" Artifact
+```
+
+**Field descriptions:**
+
+**Trace fields:**
+- `trace_id`: Unique identifier for the trace (auto-generated or provided)
+- `pipeline_name`: Name of the pipeline/function being traced
+- `project_name`: Optional grouping field enabling multi-scenario organization (e.g., "competitor-selection-demo", "listing-optimization-demo")
+- `status`: Execution status (`success`, `failure`, `bad_output`)
+- `tags`: List of string tags for categorization
+- `input`/`output`: Pipeline input and output data (JSON-serializable)
+- `started_at`/`ended_at`: Timestamps for execution timing
+
+**Step fields:**
+- `name`: Human-readable step name
+- `step_type`: Optional type identifier (e.g., "filtering", "ranking") enabling cross-pipeline queries
+- `input_count`/`output_count`: Quantitative metrics for reduction analysis
+- `artifacts`: List of typed artifacts attached to this step
+- `parent_step_id`: Optional reference for nested steps
+
+**Artifact fields:**
+- `type`: Artifact type identifier (enables cross-pipeline queries)
+- `data`: Type-specific data structure (JSON-serializable dict)
+- `timestamp`: When the artifact was created
 
 **Built-in artifact types** enable cross-pipeline queries:
 - `intermediate_items`: Collection of items considered (with sampling for large sets)
@@ -31,15 +97,22 @@ The hierarchy mirrors pipeline structure—a trace contains steps, steps contain
 - `elimination_summary`: Why items were removed (reasons map, sample eliminated)
 - `score_distribution`: Numerical scores assigned to items
 - `selection_reasoning`: Explanation of final choice (text, source, confidence)
+- `content_analysis`: Listing quality assessment (strengths, weaknesses, overall_score)
+- `pattern_summary`: Extracted patterns from competitor analysis
+- `category_scores`: Category confidence scores for categorization pipelines
 
 **Example trace structure:**
 ```json
 {
   "trace_id": "trace-abc123",
   "pipeline_name": "competitor_selection_v2",
+  "project_name": "competitor-selection-demo",
   "status": "bad_output",
+  "tags": ["category_mismatch"],
   "input": {"product_id": "B08XYZ", "title": "Premium Laptop Stand"},
   "output": {"competitor_id": "B09PHONE", "title": "Silicone Phone Case"},
+  "started_at": "2024-01-15T10:00:00Z",
+  "ended_at": "2024-01-15T10:00:05Z",
   "steps": [
     {
       "name": "filtering",
@@ -53,13 +126,15 @@ The hierarchy mirrors pipeline structure—a trace contains steps, steps contain
             "input_count": 5000,
             "output_count": 180,
             "reduction_percentage": 96.4
-          }
+          },
+          "timestamp": "2024-01-15T10:00:02Z"
         },
         {
           "type": "elimination_summary",
           "data": {
             "reasons": {"price_out_of_range": 3800, "low_rating": 900}
-          }
+          },
+          "timestamp": "2024-01-15T10:00:02Z"
         }
       ]
     }
@@ -67,9 +142,11 @@ The hierarchy mirrors pipeline structure—a trace contains steps, steps contain
 }
 ```
 
+**Project grouping:** The `project_name` field enables organizing traces across multiple scenarios. Three example pipelines demonstrate this: competitor selection, listing optimization, and product categorization, each using distinct project names for cross-project querying.
+
 ## 3. API Specification
 
-Three endpoints handle ingestion and querying:
+Four endpoints handle ingestion, querying, and statistics:
 
 ### POST /ingest
 Accepts full Trace JSON, validates structure, stores in database. Returns `trace_id`.
@@ -79,6 +156,7 @@ Accepts full Trace JSON, validates structure, stores in database. Returns `trace
 {
   "trace_id": "trace-abc123",
   "pipeline_name": "competitor_selection_v2",
+  "project_name": "competitor-selection-demo",
   "status": "bad_output",
   "steps": [...]
 }
@@ -98,9 +176,15 @@ Query traces with filters. Returns trace summaries (not full traces) with pagina
 
 **Query parameters:**
 - `pipeline`: Filter by pipeline name
+- `project`: Filter by project name
 - `status`: Filter by status (success|failure|bad_output)
-- `tag`: Filter by tag
+- `tag`: Filter by tag (exact match)
 - `high_reduction`: Boolean, filter traces with >90% reduction in any step
+- `has_artifact_type`: Filter traces containing specific artifact type (cross-pipeline queryability)
+- `started_after`: Filter traces started after (ISO datetime)
+- `started_before`: Filter traces started before (ISO datetime)
+- `min_duration`: Minimum duration in seconds
+- `max_duration`: Maximum duration in seconds
 - `limit`, `offset`: Pagination
 
 **Response:**
@@ -110,9 +194,11 @@ Query traces with filters. Returns trace summaries (not full traces) with pagina
     {
       "trace_id": "trace-abc123",
       "pipeline_name": "competitor_selection_v2",
+      "project_name": "competitor-selection-demo",
       "status": "bad_output",
       "step_count": 5,
-      "has_high_reduction": true
+      "has_high_reduction": true,
+      "duration": 5.2
     }
   ],
   "total": 1,
@@ -121,8 +207,27 @@ Query traces with filters. Returns trace summaries (not full traces) with pagina
 }
 ```
 
+**Query examples:**
+- `GET /traces?high_reduction=true` - Traces with >90% reduction
+- `GET /traces?has_artifact_type=selection_reasoning` - Cross-pipeline query for traces with selection reasoning
+- `GET /traces?project=competitor-selection-demo&has_artifact_type=reduction_summary` - Combined filters
+
 ### GET /traces/{trace_id}
 Returns complete trace JSON including all steps and artifacts. Used for detailed debugging.
+
+### GET /stats
+Returns statistics about stored traces for dashboard and UI population.
+
+**Response:**
+```json
+{
+  "total_traces": 150,
+  "high_reduction_count": 45,
+  "by_status": {"success": 100, "bad_output": 45, "failure": 5},
+  "top_pipelines": {"competitor_selection_v2": 50, "listing_optimization_v1": 40},
+  "by_project": {"competitor-selection-demo": 50, "listing-optimization-demo": 40}
+}
+```
 
 ## 4. Core Design Questions
 
@@ -130,7 +235,11 @@ Returns complete trace JSON including all steps and artifacts. Used for detailed
 
 **Why hierarchical?** Pipelines are hierarchical—a filtering step contains sub-decisions. A flat span structure (like OpenTelemetry) would require manual reconstruction of this hierarchy. The Trace→Step→Artifact nesting mirrors how developers think about their code.
 
-**Why typed artifacts?** Typed artifacts enable queries like "show all filtering steps with >90% reduction" across different pipelines. Pure key-value metadata can't support this without conventions. Built-in types (`reduction_summary`, `elimination_summary`) provide structure while `custom` allows full flexibility. This model is intentionally general-purpose: the same structure works for fraud detection (rule triggers), medical diagnosis (differential scoring), or customer support routing (intent scores) without modification.
+**Why typed artifacts?** Typed artifacts enable queries like "show all filtering steps with >90% reduction" across different pipelines. Pure key-value metadata can't support this without conventions. Built-in types (`reduction_summary`, `elimination_summary`, `content_analysis`, `category_scores`) provide structure while `custom` allows full flexibility. This model is intentionally general-purpose: the same structure works for fraud detection (rule triggers), medical diagnosis (differential scoring), or customer support routing (intent scores) without modification.
+
+**Why project_name?** The `project_name` field enables multi-scenario organization. Three example pipelines demonstrate this: competitor selection, listing optimization, and product categorization, each with distinct project names. This allows querying across scenarios while maintaining logical grouping.
+
+**Why step_type?** The optional `step_type` field (e.g., "filtering", "ranking") enables querying by operation type across pipelines. Combined with artifact types, this enables powerful cross-pipeline queries without requiring domain-specific knowledge.
 
 **Alternatives considered:** Flat spans (harder to visualize), pure key-value metadata (can't query patterns), domain-specific types (less general-purpose). The hierarchical typed approach balances queryability with extensibility.
 
@@ -139,15 +248,17 @@ Returns complete trace JSON including all steps and artifacts. Used for detailed
 **Scenario:** Phone case matched to laptop stand.
 
 1. Engineer inspects output → calls `trace.set_status("bad_output")` and `trace.add_tags(["category_mismatch"])`
-2. Queries bad traces: `GET /traces?status=bad_output`
-3. Gets trace_id, fetches full trace: `GET /traces/{trace_id}`
-4. Reviews steps:
+2. Queries bad traces via Streamlit UI or REST API: `GET /traces?status=bad_output&project=competitor-selection-demo`
+3. Gets trace_id, fetches full trace: `GET /traces/{trace_id}` (or views in Streamlit UI)
+4. Reviews steps in Streamlit UI or JSON response:
    - `keyword_generation`: `selection_reasoning` shows aggressive keywords generated ("stand", "case", "support")
    - `candidate_retrieval`: `intermediate_items` shows 5000 candidates found (sample of 5 shown)
    - `filtering`: `reduction_summary` shows 96% reduction (5000 → 180), `elimination_summary` shows most rejected on price/rating
    - `ranking`: `score_distribution` shows phone case scored 1.08 (highest), `selection_reasoning` shows "strong keyword overlap on 'stand' and 'case'"
 5. **Root cause:** Aggressive keyword generation created generic terms, category check was bypassed, ranking confused "stand" (laptop stand) with "case" (phone case)
 6. **Fix:** Relax keyword generation, restore category check, improve ranking to consider category match
+
+The Streamlit UI provides interactive browsing with filters, artifact visualization, and step-by-step navigation, making this debugging process more efficient than JSON inspection alone.
 
 ### 4.3 Queryability
 
@@ -158,7 +269,15 @@ Returns complete trace JSON including all steps and artifacts. Used for detailed
 - **Standardized artifact type:** `reduction_summary` with `reduction_percentage` field
 - **Developer convention:** Use `step_type="filtering"` and log `reduction_summary` artifact
 - **Backend pre-computation:** On ingest, backend scans for `reduction_summary` artifacts and sets `has_high_reduction` flag if any step has >90% reduction
+- **Artifact type extraction:** Backend extracts all artifact types from each trace and stores them in `artifact_types` JSON array for fast querying
 - **Query:** `GET /traces?high_reduction=true` works across all pipelines
+
+**Cross-pipeline artifact queries:** The `has_artifact_type` parameter enables finding traces containing specific artifact types across different pipelines and projects. For example:
+- `GET /traces?has_artifact_type=selection_reasoning` - All traces with selection reasoning (across competitor selection, categorization, etc.)
+- `GET /traces?has_artifact_type=content_analysis&project=listing-optimization-demo` - Listing optimization traces with content analysis
+- `GET /traces?has_artifact_type=category_scores` - All categorization traces with category scores
+
+**Multi-scenario demonstration:** Three example pipelines (competitor selection, listing optimization, product categorization) use distinct project names and artifact types, demonstrating how the same query patterns work across different use cases.
 
 **Constraints:** Developers are encouraged (not required) to use `step_type` and built-in artifact types. Trade-off: more structured → more powerful queries, but requires conventions.
 
@@ -197,6 +316,13 @@ with trace.step("filtering", step_type="filtering") as step:
     step.log_artifact("reduction_summary", {...})
 ```
 
+**Multi-scenario examples:** Three complete example pipelines demonstrate different use cases:
+- Competitor selection (competitor-selection-demo): Uses `reduction_summary`, `elimination_summary`, `selection_reasoning`
+- Listing optimization (listing-optimization-demo): Uses `content_analysis`, `pattern_summary`
+- Product categorization (product-categorization-demo): Uses `category_scores`, `selection_reasoning`
+
+Each example shows good and bad runs, demonstrating how X-Ray helps debug different types of decision pipelines.
+
 **Backend unavailable:**
 SDK fails silently by default (`fail_silently=True` in config). Logs warning, doesn't crash pipeline. Future: queue to file for retry, local buffering.
 
@@ -215,10 +341,11 @@ X-Ray would have captured: (1) candidate articles with scores, (2) filtering dec
 2. **Distributed tracing:** Trace ID propagation across services (microservices, async jobs)
 3. **Query DSL:** JSON-based filter language for complex queries (beyond simple parameters)
 4. **Storage optimization:** Time-series DB (TimescaleDB), compression, storage tiers
-5. **Web UI:** Timeline visualization, search interface, artifact inspection
+5. **Enhanced UI:** Timeline visualization, advanced search interface, artifact comparison (beyond current Streamlit prototype)
 6. **Multi-language SDKs:** JavaScript, Go, Java for broader adoption
+7. **Real-time trace streaming:** Live debugging for long-running pipelines
 
-**Biggest limitations of prototype:** Synchronous sender blocks execution, SQLite doesn't scale, no distributed tracing, limited query capabilities.
+**Biggest limitations of prototype:** Synchronous sender blocks execution, SQLite doesn't scale, no distributed tracing, duration filtering done post-query (not optimized in SQL), basic UI (Streamlit functional but not production-grade).
 
 ## 5. Trade-offs & Alternatives
 
@@ -229,24 +356,37 @@ X-Ray would have captured: (1) candidate articles with scores, (2) filtering dec
 | Artifacts | Typed with built-ins | Enables cross-pipeline queries | Pure key-value metadata | Less flexible, but more powerful queries |
 | Sampling | Developer-controlled | Flexibility, explicit | Automatic adaptive sampling | More work for dev, but better control |
 | Sender | Synchronous HTTP | Simple, reliable | Async queue, background thread | Blocks pipeline, but easier to debug |
+| UI | Streamlit | Fast to build, interactive, Python-native | Custom React UI | Less polished, but functional for prototype |
+| Query | REST API + artifact types | Simple, cross-pipeline, easy to use | GraphQL, SQL DSL | Less flexible, but easier to understand and use |
 
 ## 6. Implementation Notes
 
 **Tech stack:**
 - SDK: Python with dataclasses, context managers
 - Backend: FastAPI + SQLite + Pydantic
+- UI: Streamlit for interactive trace browsing
 - Why: Fast to prototype, familiar, sufficient for demo
+
+**What was built:**
+- **SDK**: Full instrumentation API with context managers, artifact logging, project grouping
+- **Backend**: REST API with artifact-based querying, stats endpoint, time/duration filtering
+- **Storage**: SQLite with JSON columns for flexibility, artifact type extraction and indexing
+- **UI**: Streamlit app with filters, trace list, detail view, and artifact visualization
+- **Examples**: Three complete scenarios (competitor selection, listing optimization, product categorization) demonstrating multi-scenario use
+- **Cross-pipeline queries**: Artifact type filtering across projects via `has_artifact_type` parameter
 
 **Limitations:**
 - Single-server (no distributed tracing yet)
 - SQLite (not production-scale, but fine for prototype)
 - No auth (would add API keys in production)
-- No UI (CLI/API only—`query_demo.py` shows usage)
+- Basic UI (Streamlit - functional but not production-grade)
 - Synchronous sender (blocks pipeline execution)
+- Duration filtering done post-query (not optimized in SQL)
 
 **What was not built:**
-- Web UI (would use React + timeline visualization)
+- Advanced web UI beyond Streamlit (would use React + timeline visualization for production)
 - Distributed tracing (would add trace_id propagation headers)
-- Query DSL (would add JSON filter language)
-- Auto-sampling (would add adaptive strategies based on volume)
+- Query DSL (REST API sufficient for prototype, but JSON filter language would add flexibility)
+- Auto-sampling (developer-controlled sampling sufficient for prototype)
+- Multi-language SDKs (Python only for now)
 

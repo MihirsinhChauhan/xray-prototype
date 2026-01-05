@@ -73,7 +73,7 @@ def run_competitor_selection(
                 "selection_reasoning",
                 {
                     "text": (
-                        f"Generated {len(keywords)} keywords from product title "
+                        f"Generated {keywords} keywords from product title "
                         "using LLM"
                     ),
                     "source": "llm",

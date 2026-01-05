@@ -45,12 +45,14 @@ class TraceListItem(BaseModel):
     id: str
     trace_id: str
     pipeline_name: str
+    project_name: Optional[str] = None
     status: str
     started_at: datetime
     ended_at: Optional[datetime]
     tags: List[str]
     step_count: int
     has_high_reduction: bool
+    duration: Optional[float] = None  # Duration in seconds
 
 class TraceQueryResponse(BaseModel):
     traces: List[TraceListItem]
